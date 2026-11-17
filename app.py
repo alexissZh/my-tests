@@ -1,221 +1,938 @@
-import streamlit as st
-import re
+# -*- coding: utf-8 -*-
+"""
+Тренажёр для подготовки к диагностической работе (Streamlit, бесплатно).
+
+Что умеет:
+  * Тесты (по темам или все темы сразу) - вопросы и варианты ответов перемешиваются
+  * Определения (открытые вопросы) - вводите ответ, программа сверяет
+  * Соотнесение (последовательности, таблицы) - выбираете из списков
+  * Задачи - вводите только итоговый ответ (число или короткий текст)
+  * Эссе - пишете текст, программа проверяет полноту ключевых понятий
+Каждый запуск перемешивает задания заново. Никаких платных сервисов не нужно.
+
+Файлы с данными лежат рядом с app.py (в корне репозитория):
+  *.txt  - тесты по темам, "определения.txt", "эссе.txt"
+  задачи.json, соотнесение.json, папка images/
+"""
+import base64
+import difflib
+import html
+import json
+import math
 import os
 import random
+import re
+from collections import Counter
 
-st.set_page_config(page_title="Мой тест", page_icon="📝", layout="wide")
-st.title("📝 Тестирование")
+import streamlit as st
 
-def get_available_tests(base_dir):
-    txt_files = []
-    for root, dirs, files in os.walk(base_dir):
-        for file in files:
-            if file.endswith('.txt'):
-                rel_path = os.path.relpath(os.path.join(root, file), base_dir)
-                txt_files.append(rel_path)
-    return sorted(txt_files)
+BASE = os.path.dirname(os.path.abspath(__file__))
+IMG_DIR = os.path.join(BASE, "images")
+IMG_RE = re.compile(r"\[рисунок/формула#(\w+)\]")
+
+
+# =====================================================================
+#  ОБЩИЕ УТИЛИТЫ
+# =====================================================================
+def norm(s):
+    """Нижний регистр, ё->е, только буквы/цифры."""
+    s = (s or "").lower().replace("ё", "е")
+    s = re.sub(r"[^0-9a-zа-я]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def clean_markers(s):
+    return IMG_RE.sub("", s or "").strip()
+
+
+def latin_ratio(s):
+    letters = re.findall(r"[A-Za-zА-Яа-яЁё]", s or "")
+    if not letters:
+        return 0.0
+    return len(re.findall(r"[A-Za-z]", s)) / len(letters)
+
+
+def show_text(text):
+    """Показывает обычный текст без markdown-разметки, с переносами строк."""
+    st.markdown(
+        "<div style='white-space:pre-wrap'>%s</div>" % html.escape(text or ""),
+        unsafe_allow_html=True,
+    )
+
+
+# =====================================================================
+#  ПОИСК И РАЗБОР ФАЙЛОВ
+# =====================================================================
+def find_files():
+    tests, defs, essays, tasks, matching = [], [], [], [], []
+    for root, dirs, files in os.walk(BASE):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "images" and d != "__pycache__"]
+        for f in sorted(files):
+            low = f.lower()
+            path = os.path.join(root, f)
+            rel = os.path.relpath(path, BASE)
+            if low.endswith(".txt"):
+                if low in ("requirements.txt",) or "соотнес" in low:
+                    continue
+                if "определен" in low:
+                    defs.append(rel)
+                elif "эссе" in low:
+                    essays.append(rel)
+                else:
+                    tests.append(rel)
+            elif low.endswith(".json"):
+                if "задач" in low:
+                    tasks.append(rel)
+                elif "соотнес" in low:
+                    matching.append(rel)
+    return dict(tests=sorted(tests), defs=defs, essays=essays, tasks=tasks, matching=matching)
+
+
+def read_file(rel):
+    with open(os.path.join(BASE, rel), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def split_key(text):
+    parts = re.split(r"(?im)^\s*Answer Key\s*$", text, maxsplit=1)
+    main = parts[0]
+    key = parts[1] if len(parts) > 1 else ""
+    return main, key
+
+
+def numbered(lines, pattern):
+    """
+    Делит строки на блоки по номерам 1, 2, 3 ... строго по порядку.
+    Номер, нарушающий порядок (например, список 1. 2. 3. внутри вопроса),
+    считается продолжением текста.
+    Возвращает dict {номер: [строки]}.
+    """
+    blocks, cur, expected = {}, None, 1
+    rx = re.compile(pattern)
+    for line in lines:
+        m = rx.match(line)
+        if m and int(m.group(1)) == expected:
+            cur = expected
+            blocks[cur] = [m.group(2)]
+            expected += 1
+        elif cur is not None:
+            blocks[cur].append(line.rstrip())
+    return blocks
+
 
 @st.cache_data(show_spinner=False)
-def parse_test(file_content):
-    parts = re.split(r'Answer Key', file_content, flags=re.IGNORECASE)
-    main_text = parts[0]
-    key_text = parts[1] if len(parts) > 1 else ""
-
+def parse_tests(text):
+    """Тесты: возвращает список {'q', 'opts': [(буква, текст)], 'correct': [буквы]}."""
+    main, key = split_key(text)
+    # --- ключ
     answers = {}
-    for line in key_text.strip().split('\n'):
-        line = line.strip()
-        if not line: continue
-        
-        match = re.match(r'^(\d+)\s*-\s*(.+)$', line)
-        if match:
-            q_num = int(match.group(1))
-            ans_str = match.group(2).strip()
-            
-            letters = re.findall(r'\(([a-zа-я])\)', ans_str.lower())
-            if letters:
-                answers[q_num] = {'type': 'standard', 'val': letters}
-            elif re.match(r'^\d+\s*-\s*[А-Яа-яA-Za-z]', ans_str):
-                pairs = re.findall(r'(\d+)\s*-\s*([А-Яа-яA-Za-z])', ans_str)
-                answers[q_num] = {'type': 'matching', 'val': dict(pairs)}
-            else:
-                nums = re.findall(r'\d', ans_str)
-                answers[q_num] = {'type': 'sequence', 'val': nums, 'raw': ans_str}
-
-    questions = {}
-    current_q = None
-    lines = main_text.split('\n')
-    
-    for line in lines:
-        line = line.strip()
-        if not line: continue
-        
-        q_match = re.match(r'^(\d+)\.\s+(.*)', line)
-        if q_match:
-            current_q = int(q_match.group(1))
-            questions[current_q] = {'text': q_match.group(2), 'options': {}}
-        elif current_q and line.startswith('('):
-            opt_match = re.match(r'^\(([a-zа-я])\)\s*(.*)', line.lower())
-            if opt_match:
-                letter = opt_match.group(1)
-                text = line[3:].strip()
-                questions[current_q]['options'][letter] = text
-            else:
-                questions[current_q]['text'] += " " + line
-        elif current_q:
-            if re.match(r'^\d+\.', line):
-                pass
-            else:
-                questions[current_q]['text'] += " " + line
-
-    return questions, answers
-
-base_dir = os.path.dirname(os.path.abspath(__file__))
-available_files = get_available_tests(base_dir)
-
-if not available_files:
-    st.warning("В папке не найдено ни одного .txt файла с тестами!")
-else:
-    selected_file = st.selectbox("Выберите файл с тестами:", available_files)
-    
-    # Галочка для удаления дубликатов
-    remove_dups = st.checkbox("Убрать повторяющиеся вопросы", value=True)
-
-    if selected_file:
-        file_path = os.path.join(base_dir, selected_file)
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
-        except Exception as e:
-            st.error(f"Ошибка при чтении файла: {e}")
-            st.stop()
-
-        questions, answers = parse_test(content)
-        
-        if not answers or not questions:
-            st.warning("Не удалось найти вопросы или ключ ответов в этом файле.")
+    for n, blk in numbered(key.split("\n"), r"^\s*(\d+)\s*-\s*(.*)$").items():
+        answers[n] = re.findall(r"\(([a-z])\)", " ".join(blk).lower())
+    # --- вопросы
+    items = []
+    cur, expected = None, 1
+    for raw in main.split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("SUBJECT:") or line.startswith("SECTION"):
+            continue
+        m = re.match(r"^(\d+)\.\s+(.*)$", line)
+        if m and int(m.group(1)) == expected:
+            cur = {"n": expected, "q": m.group(2), "opts": []}
+            items.append(cur)
+            expected += 1
+            continue
+        if cur is None:
+            continue
+        mo = re.match(r"^\(([a-z])\)\s*(.*)$", line)
+        if mo:
+            cur["opts"].append([mo.group(1), mo.group(2)])
+        elif cur["opts"]:
+            cur["opts"][-1][1] += " " + line
         else:
-            # --- ПЕРЕМЕШИВАНИЕ И ОЧИСТКА ОТ ДУБЛИКАТОВ ---
-            if ('shuffled_qs' not in st.session_state 
-                or st.session_state.get('current_file') != selected_file 
-                or st.session_state.get('remove_dups') != remove_dups):
-                
-                valid_qs = []
-                seen_texts = set()
-                
-                for q_num in answers.keys():
-                    if q_num in questions:
-                        # Берем только те, где есть варианты или это спец-задания
-                        if answers[q_num]['type'] == 'standard' and len(questions[q_num]['options']) > 0:
-                            q_text = questions[q_num]['text'].strip().lower()
-                            # Если нужно убрать дубликаты и такой текст уже был - пропускаем
-                            if remove_dups and q_text in seen_texts:
-                                continue
-                            seen_texts.add(q_text)
-                            valid_qs.append(q_num)
-                        elif answers[q_num]['type'] == 'sequence' or (answers[q_num]['type'] == 'matching' and "Дон" in questions[q_num]['text']):
-                            q_text = questions[q_num]['text'].strip().lower()
-                            if remove_dups and q_text in seen_texts:
-                                continue
-                            seen_texts.add(q_text)
-                            valid_qs.append(q_num)
-                
-                random.shuffle(valid_qs)
-                st.session_state['shuffled_qs'] = valid_qs
-                st.session_state['current_file'] = selected_file
-                st.session_state['remove_dups'] = remove_dups
-                
-                shuffled_options = {}
-                for q_num in valid_qs:
-                    if answers[q_num]['type'] == 'standard':
-                        opts = list(questions[q_num]['options'].keys())
-                        random.shuffle(opts)
-                        shuffled_options[q_num] = opts
-                st.session_state['shuffled_options'] = shuffled_options
-            
-            current_qs = st.session_state['shuffled_qs']
-            current_opts = st.session_state['shuffled_options']
-            
-            if not current_qs:
-                st.info("Все вопросы оказались дубликатами или не найдены.")
+            cur["q"] += " " + line
+    result = []
+    for it in items:
+        corr = answers.get(it["n"], [])
+        if len(it["opts"]) >= 2 and corr:
+            result.append({"q": it["q"], "opts": [tuple(o) for o in it["opts"]], "correct": corr})
+    return result
+
+
+@st.cache_data(show_spinner=False)
+def parse_qa(text):
+    """Определения и эссе: список {'q': вопрос, 'a': ответ (может быть многострочным)}."""
+    main, key = split_key(text)
+    qs = {}
+    started = False
+    cur, expected = None, 1
+    for raw in main.split("\n"):
+        line = raw.rstrip()
+        if line.startswith("SUBJECT:") or line.startswith("SECTION"):
+            continue
+        m = re.match(r"^(\d+)\.\s+(.*)$", line.strip())
+        if m and int(m.group(1)) == expected:
+            cur = expected
+            qs[cur] = [m.group(2)]
+            expected += 1
+            started = True
+        elif started and cur is not None:
+            qs[cur].append(line.strip())
+    ans = numbered([l for l in key.split("\n")], r"^\s*(\d+)\s*-\s*(.*)$")
+    out = []
+    for n in sorted(qs):
+        if n in ans:
+            q = "\n".join(x for x in qs[n]).strip()
+            a = "\n".join(ans[n]).strip()
+            out.append({"q": q, "a": a})
+    return out
+
+
+@st.cache_data(show_spinner=False)
+def load_json(rel):
+    with open(os.path.join(BASE, rel), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# =====================================================================
+#  ПРОВЕРКА КОРОТКИХ ОТВЕТОВ (определения, часть задач)
+# =====================================================================
+def answer_variants(ans):
+    """Первая строка ключа; варианты разделены ' / '. Скобочные пояснения необязательны."""
+    first = ans.split("\n")[0].strip()
+    vs = [v.strip() for v in re.split(r"\s+/\s+", first) if v.strip()]
+    if not vs:
+        vs = [first]
+    extra = []
+    for v in vs:
+        no_par = re.sub(r"\([^)]*\)", " ", v).strip()
+        if no_par and no_par != v:
+            extra.append(no_par)
+    return vs + extra
+
+
+def check_short(user, variants):
+    u = norm(user)
+    if not u:
+        return False
+    for v in variants:
+        n = norm(v)
+        if not n:
+            continue
+        if u == n:
+            return True
+        if sorted(u.split()) == sorted(n.split()):
+            return True
+        if difflib.SequenceMatcher(None, u, n).ratio() >= 0.88:
+            return True
+        if len(n) >= 4 and n in u and len(u) <= len(n) * 2 + 6:
+            return True
+    return False
+
+
+# =====================================================================
+#  ПРОВЕРКА ЧИСЛОВЫХ ОТВЕТОВ (задачи)
+# =====================================================================
+_NUM_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё_])\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d+)?"
+    r"|(?<![A-Za-zА-Яа-яЁё_\d])\d+(?:[.,]\d+)?"
+)
+
+
+def parse_numbers(s):
+    nums = []
+    for m in _NUM_RE.finditer(s or ""):
+        t = m.group(0).replace("\u00a0", "").replace(" ", "").replace(",", ".")
+        try:
+            nums.append(float(t))
+        except ValueError:
+            pass
+    return nums
+
+
+def expected_numbers(ans):
+    """Числа из итогового ответа: берём то, что после '=' и слов 'составит/равна/...'."""
+    ans = clean_markers(ans)
+    marked, plain = [], []
+    for seg in re.split(r";|,\s|\.\s", ans):
+        s = seg
+        has = False
+        if "=" in s:
+            s = s.split("=")[-1]
+            has = True
+        for kw in ("составит", "составляет", "равна", "равен", "равно", "примерно"):
+            if kw in s:
+                s = s.split(kw)[-1]
+                has = True
+        (marked if has else plain).extend(parse_numbers(s))
+    return marked if marked else plain
+
+
+def check_numeric(user, expected):
+    got = parse_numbers(user)
+    pool = list(got)
+    missing = []
+    for e in expected:
+        hit = None
+        for i, g in enumerate(pool):
+            tol = max(1e-9, abs(e) * 0.015)
+            if abs(g - e) <= tol:
+                hit = i
+                break
+        if hit is None:
+            missing.append(e)
+        else:
+            pool.pop(hit)
+    return len(missing) == 0, missing
+
+
+def fmt_num(x):
+    if abs(x - round(x)) < 1e-9:
+        return str(int(round(x)))
+    if abs(x) < 1e-3:
+        return ("%.10f" % x).rstrip("0").replace(".", ",")
+    return ("%.6g" % x).replace(".", ",")
+
+
+# =====================================================================
+#  ПРОВЕРКА ЭССЕ И РАЗВЁРНУТЫХ ОТВЕТОВ (по ключевым понятиям)
+# =====================================================================
+STOP = set(
+    "это как так что для или при его ее их над под без также который которые которая которых "
+    "тоже быть есть были будет можно нужно очень если между более менее только этот эта эти того "
+    "этой всех все этом свою свои своих чтобы когда тогда потому поэтому такой такие таким такая "
+    "один одна одно нет они она оно его чем вот еще уже после перед через даже либо либо ним них "
+    "для или еще тем том там тут где куда откуда всего всей всем всего".split()
+)
+
+
+def tokens(s):
+    return [w for w in norm(clean_markers(s)).split() if len(w) >= 4 and w not in STOP]
+
+
+def stem5(w):
+    return w[:5] if len(w) > 5 else w
+
+
+def words_match(a, b):
+    n = min(len(a), len(b))
+    cp = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        cp += 1
+    return cp >= max(3, min(5, n - 1))
+
+
+def key_terms(sample, question="", corpus_idf=None, top=25):
+    toks = tokens(sample)
+    qstems = {stem5(w) for w in tokens(question)}
+    groups = {}
+    for w in toks:
+        s = stem5(w)
+        if s in qstems:
+            continue
+        g = groups.setdefault(s, Counter())
+        g[w] += 1
+    scored = []
+    for s, g in groups.items():
+        tf = sum(g.values())
+        idf = (corpus_idf or {}).get(s, 1.0)
+        scored.append((tf * idf, g.most_common(1)[0][0]))
+    scored.sort(reverse=True)
+    k = min(top, max(6, int(len(scored) * 0.45)))
+    return scored[:k]
+
+
+def build_idf(samples):
+    df = Counter()
+    for t in samples:
+        for s in {stem5(w) for w in tokens(t)}:
+            df[s] += 1
+    n = max(1, len(samples))
+    return {s: math.log((n + 1) / (c + 1)) + 1.0 for s, c in df.items()}
+
+
+def check_text(user, sample, question="", idf=None):
+    terms = key_terms(sample, question, idf)
+    utoks = tokens(user)
+    found, missing = [], []
+    total = sum(w for w, _ in terms) or 1.0
+    got = 0.0
+    for weight, word in terms:
+        if any(words_match(word, u) for u in utoks):
+            found.append(word)
+            got += weight
+        else:
+            missing.append(word)
+    return {
+        "coverage": got / total,
+        "found": found,
+        "missing": missing,
+        "n_user": len(user.split()),
+        "n_sample": len(sample.split()),
+    }
+
+
+# =====================================================================
+#  КАРТИНКИ И ТАБЛИЦЫ В ЗАДАЧАХ (HTML)
+# =====================================================================
+@st.cache_data(show_spinner=False)
+def img_b64(key):
+    path = os.path.join(IMG_DIR, key + ".png")
+    if not os.path.exists(path):
+        return None, 0
+    try:
+        from PIL import Image
+
+        w = Image.open(path).size[0]
+    except Exception:
+        w = 300
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode(), w
+
+
+def rich_html(text):
+    """Текст с метками картинок -> HTML (картинки встроены в строку)."""
+    parts = IMG_RE.split(text or "")
+    out = []
+    for i, p in enumerate(parts):
+        if i % 2 == 0:
+            out.append(html.escape(p).replace("\n", "<br>"))
+        else:
+            b64, w = img_b64(p)
+            if not b64:
+                out.append("[рисунок]")
+            elif w >= 300:
+                out.append("<img src='data:image/png;base64,%s' style='max-width:46%%;margin:4px;vertical-align:top'>" % b64)
             else:
-                st.success(f"Загружено уникальных вопросов: {len(current_qs)}")
-                
-                with st.form("quiz_form"):
-                    user_answers = {}
-                    
-                    for q_index, q_num in enumerate(current_qs):
-                        q_data = questions[q_num]
-                        ans_data = answers[q_num]
-                        
-                        st.markdown(f"**Вопрос {q_index + 1}.** {q_data['text']}")
-                        
-                        if ans_data['type'] == 'standard':
-                            correct_opts = ans_data['val']
-                            shuffled_letters = current_opts.get(q_num, [])
-                            
-                            if len(correct_opts) == 1:
-                                options_list = [f"({k}) {q_data['options'][k]}" for k in shuffled_letters]
-                                choice = st.radio("Выберите ответ:", options_list, key=f"q_{q_num}", index=None, label_visibility="collapsed")
-                                if choice: user_answers[q_num] = [choice[1]]
-                            else:
-                                st.write("Выберите все правильные варианты:")
-                                selected = []
-                                for k in shuffled_letters:
-                                    if st.checkbox(f"({k}) {q_data['options'][k]}", key=f"q_{q_num}_{k}"):
-                                        selected.append(k)
-                                if selected: user_answers[q_num] = selected
+                out.append("<img src='data:image/png;base64,%s' style='vertical-align:middle'>" % b64)
+    return "".join(out)
 
-                        elif ans_data['type'] == 'matching':
-                            if "Дон" in q_data['text']:
-                                st.info(f"👉 **Сложное задание (запомните):** {ans_data['raw']}")
-                            else:
-                                for i in range(1, 10):
-                                    col1, col2 = st.columns([1, 4])
-                                    with col1:
-                                        st.write(f"Вопрос {i}")
-                                    with col2:
-                                        options = ["Не выбрано"] + list(q_data['options'].values())
-                                        choice = st.selectbox(f"Ответ для {i}", options, key=f"q_{q_num}_{i}", label_visibility="collapsed")
-                                        if choice != "Не выбрано":
-                                            user_answers[q_num] = user_answers.get(q_num, {})
-                                            user_answers[q_num][str(i)] = choice
 
-                        elif ans_data['type'] == 'sequence':
-                            st.write(f"💡 *Правильный порядок: {ans_data['raw']}*") 
-                            seq_input = st.text_input("Введите последовательность (например: 1, 2, 3, 4):", key=f"q_{q_num}")
-                            user_answers[q_num] = re.findall(r'\d', seq_input)
+def blocks_html(blocks):
+    h = []
+    for b in blocks:
+        if b["k"] == "p":
+            h.append("<p style='margin:0 0 6px 0'>%s</p>" % rich_html(b["t"]))
+        else:
+            rows = []
+            for r in b["rows"]:
+                rows.append("<tr>%s</tr>" % "".join("<td style='border:1px solid #888;padding:3px 6px;vertical-align:top'>%s</td>" % rich_html(c) for c in r))
+            h.append("<table style='border-collapse:collapse;font-size:0.9em;margin:6px 0'>%s</table>" % "".join(rows))
+    return "".join(h)
 
-                        else:
-                            st.info(f"Ответ: {ans_data.get('raw', '')}")
-                            user_answers[q_num] = []
-                        
-                        st.divider()
-                        
-                    submitted = st.form_submit_button("Проверить результаты")
 
-                if submitted:
-                    score = 0
-                    total_checked = 0
-                    st.header("Результаты")
-                    
-                    for q_num in answers.keys():
-                        if q_num not in current_qs: continue
-                        ans_data = answers[q_num]
-                        user_ans = user_answers.get(q_num, [])
-                        
-                        if ans_data['type'] == 'standard':
-                            if not questions[q_num]['options']: continue
-                            total_checked += 1
-                            if sorted(user_ans) == sorted(ans_data['val']):
-                                score += 1
-                            else:
-                                st.error(f"Вопрос: {questions[q_num]['text']} \n\nВаш ответ: {user_ans}, Правильный: {ans_data['val']}")
-                                
-                        elif ans_data['type'] == 'sequence':
-                            total_checked += 1
-                            if user_ans == ans_data['val']:
-                                score += 1
-                            else:
-                                st.error(f"Вопрос: {questions[q_num]['text']} \n\nОшибка. Ваш порядок: {user_ans}, Правильный: {ans_data['val']}")
-                            
-                    st.metric(label="Ваш результат", value=f"{score} из {total_checked}")
+def show_blocks(blocks):
+    st.markdown(blocks_html(blocks), unsafe_allow_html=True)
+
+
+# =====================================================================
+#  ЗАПУСК И ХОД ПРОХОЖДЕНИЯ
+# =====================================================================
+def new_run(kind, title, items):
+    st.session_state["run"] = {
+        "kind": kind,
+        "title": title,
+        "items": items,
+        "i": 0,
+        "res": {},
+        "id": random.randint(1, 10**9),
+    }
+
+
+def build_items(kind, files, sel, limit, dedup):
+    items = []
+    if kind == "tests":
+        paths = files["tests"] if sel == "ALL" else [sel]
+        seen = set()
+        for p in paths:
+            for it in parse_tests(read_file(p)):
+                sig = norm(it["q"]) + "|" + "|".join(sorted(norm(t) for _, t in it["opts"]))
+                if dedup and sig in seen:
+                    continue
+                seen.add(sig)
+                it = dict(it)
+                it["perm"] = random.sample(range(len(it["opts"])), len(it["opts"]))
+                it["topic"] = os.path.splitext(os.path.basename(p))[0]
+                items.append(it)
+    elif kind == "defs":
+        seen = set()
+        for p in files["defs"]:
+            for it in parse_qa(read_file(p)):
+                if dedup and norm(it["q"]) in seen:
+                    continue
+                seen.add(norm(it["q"]))
+                items.append(dict(it))
+    elif kind == "essay":
+        qa = []
+        for p in files["essays"]:
+            qa += parse_qa(read_file(p))
+        idf = build_idf([x["a"] for x in qa])
+        for it in qa:
+            d = dict(it)
+            d["idf"] = idf
+            items.append(d)
+    elif kind == "tasks":
+        for p in files["tasks"]:
+            items += [dict(x) for x in load_json(p)]
+    elif kind == "match":
+        for p in files["matching"]:
+            for x in load_json(p):
+                x = dict(x)
+                x["perm"] = random.sample(range(len(x.get("items") or x.get("options") or [1])), len(x.get("items") or x.get("options") or [1]))
+                items.append(x)
+    random.shuffle(items)
+    if limit and limit > 0:
+        items = items[:limit]
+    return items
+
+
+def goto_next(run):
+    run["i"] += 1
+    st.rerun()
+
+
+def feedback(ok, text_ok="Верно!", text_bad="Неверно."):
+    if ok:
+        st.success("✅ " + text_ok)
+    else:
+        st.error("❌ " + text_bad)
+
+
+def next_button(run, i):
+    last = i >= len(run["items"]) - 1
+    if st.button("Дальше ➡" if not last else "Показать итоги 🏁", key="next_%s_%s" % (run["id"], i), type="primary"):
+        goto_next(run)
+
+
+def override_buttons(run, i, key):
+    """Если программа ошиблась в оценке - можно исправить вручную."""
+    r = run["res"][i]
+    if r["ok"] is False:
+        if st.button("Засчитать мне как верный", key="ovr_%s" % key):
+            r["ok"] = True
+            st.rerun()
+
+
+# ---------------------------------------------------------------- тесты
+def play_test(run, i, item):
+    key = "%s_%s" % (run["id"], i)
+    done = i in run["res"]
+    st.caption("Тема: %s" % item["topic"])
+    show_text(item["q"])
+    opts = item["opts"]
+    perm = item["perm"]
+    correct = set(item["correct"])
+    multi = len(correct) > 1
+    chosen = set()
+    if multi:
+        st.write("*Выберите все верные варианты:*")
+        for k in perm:
+            letter, text = opts[k]
+            if st.checkbox(text, key="cb_%s_%s" % (key, letter), disabled=done):
+                chosen.add(letter)
+    else:
+        idx = st.radio(
+            "Выберите ответ:",
+            perm,
+            format_func=lambda k: opts[k][1],
+            index=None,
+            key="rd_%s" % key,
+            disabled=done,
+            label_visibility="collapsed",
+        )
+        if idx is not None:
+            chosen.add(opts[idx][0])
+    if not done:
+        if st.button("Проверить", key="chk_%s" % key):
+            if not chosen:
+                st.warning("Сначала выберите ответ.")
+            else:
+                run["res"][i] = {"ok": chosen == correct, "chosen": sorted(chosen)}
+                st.rerun()
+    else:
+        r = run["res"][i]
+        right = [t for l, t in opts if l in correct]
+        if r["ok"]:
+            st.success("✅ Верно!")
+        else:
+            st.error("❌ Неверно.")
+            st.markdown("**Правильно:** " + "; ".join(html.escape(x) for x in right), unsafe_allow_html=True)
+        override_buttons(run, i, key)
+        next_button(run, i)
+
+
+# ---------------------------------------------------------------- определения
+def play_defs(run, i, item):
+    key = "%s_%s" % (run["id"], i)
+    done = i in run["res"]
+    show_text(item["q"])
+    with st.form("f_%s" % key):
+        val = st.text_input("Ваш ответ", key="in_%s" % key, disabled=done)
+        sub = st.form_submit_button("Проверить", disabled=done)
+    if sub and not done:
+        ok = check_short(val, answer_variants(item["a"]))
+        run["res"][i] = {"ok": ok, "user": val}
+        st.rerun()
+    if done:
+        r = run["res"][i]
+        feedback(r["ok"], "Верно!", "Не совпало с ключом.")
+        st.markdown("**Ответ из ключа:**")
+        show_text(item["a"])
+        override_buttons(run, i, key)
+        next_button(run, i)
+    else:
+        if st.button("Не знаю, показать ответ", key="skip_%s" % key):
+            run["res"][i] = {"ok": False, "user": ""}
+            st.rerun()
+
+
+# ---------------------------------------------------------------- соотнесение
+def play_match(run, i, item):
+    key = "%s_%s" % (run["id"], i)
+    done = i in run["res"]
+    t = item["type"]
+    st.markdown("**%s**" % html.escape(item["prompt"]).replace("\n\n", "<br><br>"), unsafe_allow_html=True)
+    if t == "sequence":
+        its = item["items"]
+        labels = {k: "%s. %s" % ("АБВГДЕЖЗ"[n], its[k]) for n, k in enumerate(item["perm"])}
+        for k in item["perm"]:
+            st.write(labels[k])
+        st.write("*Расставьте по порядку (что идёт первым, вторым и т.д.):*")
+        picks = []
+        for step in range(len(its)):
+            p = st.selectbox(
+                "Шаг %d" % (step + 1),
+                [None] + list(item["perm"]),
+                format_func=lambda k: "—" if k is None else labels[k].split(".")[0],
+                key="sq_%s_%d" % (key, step),
+                disabled=done,
+            )
+            picks.append(p)
+        if not done and st.button("Проверить", key="chk_%s" % key):
+            ok = picks == list(item["order"])
+            run["res"][i] = {"ok": ok}
+            st.rerun()
+        if done:
+            r = run["res"][i]
+            feedback(r["ok"], "Верно!", "Порядок неверный.")
+            st.markdown("**Правильный порядок:**")
+            for n, k in enumerate(item["order"], 1):
+                st.write("%d. %s" % (n, its[k]))
+    elif t == "choice":
+        opts = item["options"]
+        idx = st.radio("Вариант", item["perm"], format_func=lambda k: opts[k], index=None, key="rd_%s" % key, disabled=done)
+        if not done and st.button("Проверить", key="chk_%s" % key):
+            if idx is None:
+                st.warning("Сначала выберите вариант.")
+            else:
+                run["res"][i] = {"ok": idx == item["correct"]}
+                st.rerun()
+        if done:
+            r = run["res"][i]
+            feedback(r["ok"], "Верно!", "Неверно.")
+            st.markdown("**Правильный вариант:** " + html.escape(opts[item["correct"]]), unsafe_allow_html=True)
+    elif t == "table":
+        if item.get("variants"):
+            st.write("*Варианты для выбора:*")
+            for v in item["variants"]:
+                st.write("• " + v)
+        hdr = item["fill_headers"]
+        rnd = random.Random(run["id"] + i)
+        chs = []
+        for c in item["choices"]:
+            c = list(c)
+            if len(c) > 2:
+                rnd.shuffle(c)
+            chs.append(c)
+        answers_given = {}
+        for ri, row in enumerate(item["rows"]):
+            st.markdown("<div style='margin-top:8px'><b>%s</b></div>" % html.escape(" — ".join(row)), unsafe_allow_html=True)
+            cols = st.columns(len(hdr))
+            for ci, h in enumerate(hdr):
+                with cols[ci]:
+                    k2 = "tb_%s_%d_%d" % (key, ri, ci)
+                    if len(chs[ci]) <= 3:
+                        v = st.radio(h, chs[ci], index=None, key=k2, horizontal=True, disabled=done)
+                    else:
+                        v = st.selectbox(h, [None] + chs[ci], format_func=lambda x: "—" if x is None else x, key=k2, disabled=done)
+                    answers_given[(ri, ci)] = v
+        if not done and st.button("Проверить", key="chk_%s" % key):
+            good = sum(1 for (ri, ci), v in answers_given.items() if v == item["answers"][ri][ci])
+            total = len(answers_given)
+            run["res"][i] = {"ok": good == total, "good": good, "total": total}
+            st.rerun()
+        if done:
+            r = run["res"][i]
+            if r["ok"]:
+                st.success("✅ Всё верно!")
+            else:
+                st.error("❌ Верно %d из %d." % (r["good"], r["total"]))
+            st.markdown("**Правильные ответы:**")
+            for ri, row in enumerate(item["rows"]):
+                st.markdown(
+                    "<div style='margin-bottom:4px'><b>%s</b> → %s</div>"
+                    % (html.escape(" — ".join(row)[:160]), html.escape(" | ".join(item["answers"][ri]))),
+                    unsafe_allow_html=True,
+                )
+    if done:
+        override_buttons(run, i, key)
+        next_button(run, i)
+
+
+# ---------------------------------------------------------------- задачи
+def task_mode(t):
+    if t.get("mode"):
+        return t["mode"]
+    sa = clean_markers(t.get("answer", ""))
+    if not sa.strip() or latin_ratio(sa) > 0.5:
+        return "manual"
+    if expected_numbers(sa) and len(sa) <= 220:
+        return "numeric"
+    if len(sa) <= 70 and len(sa.split()) <= 8:
+        return "short"
+    return "text"
+
+
+def play_task(run, i, t):
+    key = "%s_%s" % (run["id"], i)
+    done = i in run["res"]
+    mode = task_mode(t)
+    st.caption("Задача (%s)" % t.get("source", ""))
+    show_blocks(t["cond"])
+    if mode in ("numeric", "short"):
+        hint = "Введите только итоговый ответ" + (" (число; единицы измерения можно не писать)." if mode == "numeric" else ".")
+        with st.form("f_%s" % key):
+            val = st.text_input(hint, key="in_%s" % key, disabled=done)
+            sub = st.form_submit_button("Проверить", disabled=done)
+        if sub and not done:
+            if mode == "numeric":
+                exp = expected_numbers(t["answer"])
+                ok, miss = check_numeric(val, exp)
+                run["res"][i] = {"ok": ok, "miss": miss}
+            else:
+                ok = check_short(val, t.get("accept") or answer_variants(clean_markers(t["answer"])))
+                run["res"][i] = {"ok": ok}
+            st.rerun()
+        if not done and st.button("Не знаю, показать решение", key="skip_%s" % key):
+            run["res"][i] = {"ok": False, "miss": []}
+            st.rerun()
+    elif mode == "text":
+        st.write("*Опишите ответ своими словами (проверка по ключевым понятиям):*")
+        with st.form("f_%s" % key):
+            val = st.text_area("Ваш ответ", key="in_%s" % key, height=160, disabled=done)
+            sub = st.form_submit_button("Проверить", disabled=done)
+        if sub and not done:
+            ref = clean_markers(t["answer"]) + " " + " ".join(clean_markers(b.get("t", "")) for b in t["solution"] if b["k"] == "p")
+            res = check_text(val, ref, " ".join(b.get("t", "") for b in t["cond"] if b["k"] == "p"))
+            run["res"][i] = {"ok": res["coverage"] >= 0.5, "text": res}
+            st.rerun()
+        if not done and st.button("Не знаю, показать решение", key="skip_%s" % key):
+            run["res"][i] = {"ok": False}
+            st.rerun()
+    else:  # manual
+        st.info("Для этой задачи ответ не проверяется автоматически. Подумайте, потом откройте решение и оцените себя сами.")
+        if not done:
+            if st.button("Показать решение", key="show_%s" % key):
+                run["res"][i] = {"ok": None}
+                st.rerun()
+    if done:
+        r = run["res"][i]
+        if mode == "manual":
+            pass
+        elif mode == "numeric":
+            if r["ok"]:
+                st.success("✅ Верно!")
+            elif r.get("miss"):
+                st.error("❌ Не нашёл в вашем ответе: " + ", ".join(fmt_num(x) for x in r["miss"]))
+            else:
+                st.error("❌ Решение открыто без ответа.")
+        elif mode == "text" and r.get("text"):
+            c = r["text"]
+            pct = int(round(c["coverage"] * 100))
+            (st.success if r["ok"] else st.warning)("Полнота ключевых понятий: %d%%" % pct)
+            if c["missing"]:
+                st.write("Не хватает понятий: " + ", ".join(c["missing"]))
+        elif r["ok"] is not None:
+            feedback(r["ok"], "Верно!", "Не совпало с ключом.")
+        st.markdown("**Итоговый ответ из ключа:**")
+        st.markdown("<div>%s</div>" % rich_html(t["answer"]), unsafe_allow_html=True)
+        with st.expander("Полное решение", expanded=(mode in ("manual", "text"))):
+            show_blocks(t["solution"])
+        if mode == "manual":
+            c1, c2, _ = st.columns([1, 1, 3])
+            if r["ok"] is None:
+                if c1.button("✅ Я ответил(а) верно", key="mv_%s" % key):
+                    r["ok"] = True
+                    st.rerun()
+                if c2.button("❌ Не совсем", key="mx_%s" % key):
+                    r["ok"] = False
+                    st.rerun()
+            else:
+                feedback(r["ok"], "Записано: верно", "Записано: нужно повторить")
+                next_button(run, i)
+        else:
+            override_buttons(run, i, key)
+            next_button(run, i)
+
+
+# ---------------------------------------------------------------- эссе
+def play_essay(run, i, item):
+    key = "%s_%s" % (run["id"], i)
+    done = i in run["res"]
+    st.markdown("**Тема эссе:**")
+    show_text(item["q"])
+    with st.form("f_%s" % key):
+        val = st.text_area("Напишите эссе", key="in_%s" % key, height=320, disabled=done)
+        sub = st.form_submit_button("Проверить", disabled=done)
+    if sub and not done:
+        if len(val.split()) < min(15, max(3, len(item["a"].split()) // 2)):
+            st.warning("Слишком коротко - напишите хотя бы несколько предложений.")
+        else:
+            res = check_text(val, item["a"], item["q"], item.get("idf"))
+            run["res"][i] = {"ok": res["coverage"] >= 0.5, "text": res, "user": val}
+            st.rerun()
+    if not done and st.button("Пропустить и посмотреть примерный ответ", key="skip_%s" % key):
+        run["res"][i] = {"ok": False, "text": None, "user": ""}
+        st.rerun()
+    if done:
+        r = run["res"][i]
+        c = r.get("text")
+        if c:
+            pct = int(round(c["coverage"] * 100))
+            st.progress(min(1.0, c["coverage"]))
+            if pct >= 70:
+                st.success("Отлично: покрыто %d%% ключевых понятий." % pct)
+            elif pct >= 45:
+                st.warning("Неплохо: покрыто %d%% ключевых понятий, есть что добавить." % pct)
+            else:
+                st.error("Слабо: покрыто %d%% ключевых понятий." % pct)
+            if c["found"]:
+                st.write("✅ Есть: " + ", ".join(c["found"]))
+            if c["missing"]:
+                st.write("➕ Не хватает: " + ", ".join(c["missing"]))
+            if c["n_user"] < c["n_sample"] * 0.4:
+                st.info("Ваш текст заметно короче примерного ответа (%d и %d слов)." % (c["n_user"], c["n_sample"]))
+            st.caption(
+                "Автопроверка оценивает полноту ключевых понятий, а не качество рассуждений и не фактическую точность. "
+                "Сверьтесь с примерным ответом ниже."
+            )
+        with st.expander("Примерный ответ", expanded=True):
+            show_text(item["a"])
+        override_buttons(run, i, key)
+        next_button(run, i)
+
+
+# ---------------------------------------------------------------- итоги
+def show_summary(run, files):
+    items, res = run["items"], run["res"]
+    graded = [k for k, v in res.items() if v.get("ok") is not None]
+    good = sum(1 for k in graded if res[k]["ok"])
+    st.balloons() if graded and good == len(items) else None
+    st.header("Итоги: %d из %d" % (good, len(items)))
+    wrong = [k for k in range(len(items)) if not res.get(k, {}).get("ok")]
+    if wrong:
+        st.write("Нужно повторить: %d" % len(wrong))
+        if st.button("🔁 Повторить только ошибки", type="primary"):
+            sub = []
+            for k in wrong:
+                it = dict(items[k])
+                if run["kind"] == "tests":
+                    it["perm"] = random.sample(range(len(it["opts"])), len(it["opts"]))
+                sub.append(it)
+            random.shuffle(sub)
+            new_run(run["kind"], run["title"] + " (ошибки)", sub)
+            st.rerun()
+        with st.expander("Показать, где были ошибки"):
+            for k in wrong:
+                it = items[k]
+                if run["kind"] == "tests":
+                    right = "; ".join(t for l, t in it["opts"] if l in it["correct"])
+                    st.markdown("**%s**<br>Правильно: %s" % (html.escape(it["q"]), html.escape(right)), unsafe_allow_html=True)
+                elif run["kind"] in ("defs", "essay"):
+                    st.markdown("**%s**<br>Ключ: %s" % (html.escape(it["q"][:300]), html.escape(it["a"][:400])), unsafe_allow_html=True)
+                elif run["kind"] == "tasks":
+                    st.markdown("**Задача (%s)**: ответ - %s" % (it.get("source", ""), clean_markers(it["answer"])[:300]))
+                else:
+                    st.markdown("**%s**" % html.escape(it["prompt"][:200]))
+                st.divider()
+    else:
+        st.success("Ошибок нет - отлично! 🎉")
+    if st.button("🔀 Начать заново (всё перемешать)"):
+        items2 = build_items(run["kind"], files, run.get("sel", "ALL"), run.get("limit", 0), run.get("dedup", True))
+        new_run(run["kind"], run["title"].replace(" (ошибки)", ""), items2)
+        st.session_state["run"]["sel"] = run.get("sel", "ALL")
+        st.session_state["run"]["limit"] = run.get("limit", 0)
+        st.session_state["run"]["dedup"] = run.get("dedup", True)
+        st.rerun()
+
+
+# =====================================================================
+#  ГЛАВНАЯ СТРАНИЦА
+# =====================================================================
+MODES = {
+    "📝 Тесты": "tests",
+    "🔤 Определения": "defs",
+    "🔗 Соотнесение": "match",
+    "🧮 Задачи": "tasks",
+    "✍️ Эссе": "essay",
+}
+PLAYERS = {"tests": play_test, "defs": play_defs, "match": play_match, "tasks": play_task, "essay": play_essay}
+
+
+def main():
+    st.set_page_config(page_title="Тренажёр к диагностической работе", page_icon="📝", layout="wide")
+    st.title("📝 Тренажёр к диагностической работе")
+    files = find_files()
+
+    with st.sidebar:
+        st.header("Что решаем?")
+        mode_label = st.radio("Вид заданий", list(MODES.keys()))
+        kind = MODES[mode_label]
+        sel = "ALL"
+        if kind == "tests":
+            if not files["tests"]:
+                st.warning("Не найдено ни одного .txt с тестами.")
+            else:
+                names = {"ALL": "Все темы вперемешку"}
+                for p in files["tests"]:
+                    names[p] = os.path.splitext(os.path.basename(p))[0]
+                sel = st.selectbox("Тема", list(names.keys()), format_func=lambda k: names[k])
+        need = {"defs": "defs", "tasks": "tasks", "match": "matching", "essay": "essays"}.get(kind)
+        if need and not files[need]:
+            st.warning("Не найден файл с данными для этого раздела (см. инструкцию).")
+        limit = st.number_input("Сколько заданий взять (0 = все)", min_value=0, value=0, step=5)
+        dedup = True
+        if kind in ("tests", "defs"):
+            dedup = st.checkbox("Убрать повторяющиеся вопросы", value=True)
+        start = st.button("▶ Начать / перемешать заново", type="primary")
+
+    if start:
+        if kind == "tests" and not files["tests"] or (need and not files[need]):
+            st.error("Для этого раздела нет файлов с данными.")
+        else:
+            items = build_items(kind, files, sel, int(limit), dedup)
+            if not items:
+                st.error("Не удалось загрузить задания. Проверьте файлы.")
+            else:
+                title = mode_label if kind != "tests" else "Тесты: %s" % ("все темы" if sel == "ALL" else os.path.splitext(os.path.basename(sel))[0])
+                new_run(kind, title, items)
+                st.session_state["run"].update({"sel": sel, "limit": int(limit), "dedup": dedup})
+                st.rerun()
+
+    run = st.session_state.get("run")
+    if not run:
+        st.info("Выберите вид заданий слева и нажмите «▶ Начать». Каждый запуск перемешивает задания (в тестах - и варианты ответов).")
+        return
+    st.subheader(run["title"])
+    n = len(run["items"])
+    i = run["i"]
+    if i >= n:
+        show_summary(run, files)
+        return
+    st.progress(i / n, text="Задание %d из %d" % (i + 1, n))
+    PLAYERS[run["kind"]](run, i, run["items"][i])
+
+
+if __name__ == "__main__":
+    main()
