@@ -22,6 +22,7 @@ import math
 import os
 import random
 import re
+import time
 from collections import Counter
 
 import streamlit as st
@@ -823,6 +824,258 @@ def play_essay(run, i, item):
         next_button(run, i)
 
 
+# =====================================================================
+#  ВАРИАНТ (пробная работа из разных видов заданий)
+# =====================================================================
+EXAM_SECTIONS = [
+    ("tests", "Часть 1. Тестовые задания", "tests"),
+    ("defs", "Часть 2. Определения", "defs"),
+    ("match", "Часть 3. Соотнесение и последовательности", "matching"),
+    ("tasks", "Часть 4. Задачи", "tasks"),
+    ("essay", "Часть 5. Эссе", "essays"),
+]
+
+
+def build_exam(files, counts, limit_min):
+    secs = []
+    for kind, title, need in EXAM_SECTIONS:
+        n = int(counts.get(kind, 0))
+        if n <= 0 or not files[need]:
+            continue
+        items = build_items(kind, files, "ALL", n, True)
+        if items:
+            secs.append({"kind": kind, "title": title, "items": items})
+    return {
+        "id": random.randint(1, 10**9),
+        "sections": secs,
+        "start": time.time(),
+        "limit": int(limit_min),
+        "counts": dict(counts),
+        "result": None,
+    }
+
+
+# ---- отрисовка заданий (без кнопок проверки, ответы собираются в конце)
+def ex_test(item, key):
+    show_text(item["q"])
+    opts, perm = item["opts"], item["perm"]
+    multi = len(item["correct"]) > 1
+    chosen = set()
+    if multi:
+        st.write("*Выберите все верные варианты:*")
+        for k in perm:
+            if st.checkbox(opts[k][1], key="%s_%s" % (key, opts[k][0])):
+                chosen.add(opts[k][0])
+    else:
+        idx = st.radio("Ответ", perm, format_func=lambda k: opts[k][1], index=None, key=key, label_visibility="collapsed")
+        if idx is not None:
+            chosen.add(opts[idx][0])
+    return chosen
+
+
+def ex_defs(item, key):
+    show_text(item["q"])
+    return st.text_input("Ваш ответ", key=key)
+
+
+def ex_match(item, key, seed):
+    t = item["type"]
+    st.markdown("**%s**" % html.escape(item["prompt"]).replace("\n\n", "<br><br>"), unsafe_allow_html=True)
+    if t == "sequence":
+        its = item["items"]
+        labels = {k: "%s. %s" % ("АБВГДЕЖЗ"[n], its[k]) for n, k in enumerate(item["perm"])}
+        for k in item["perm"]:
+            st.write(labels[k])
+        picks = []
+        for step in range(len(its)):
+            picks.append(
+                st.selectbox(
+                    "Шаг %d" % (step + 1),
+                    [None] + list(item["perm"]),
+                    format_func=lambda k: "—" if k is None else labels[k].split(".")[0],
+                    key="%s_%d" % (key, step),
+                )
+            )
+        return picks
+    if t == "choice":
+        opts = item["options"]
+        return st.radio("Вариант", item["perm"], format_func=lambda k: opts[k], index=None, key=key)
+    given = {}
+    if item.get("variants"):
+        st.write("*Варианты для выбора:*")
+        for v in item["variants"]:
+            st.write("• " + v)
+    hdr = item["fill_headers"]
+    rnd = random.Random(seed)
+    chs = []
+    for c in item["choices"]:
+        c = list(c)
+        if len(c) > 2:
+            rnd.shuffle(c)
+        chs.append(c)
+    for ri, row in enumerate(item["rows"]):
+        st.markdown("<div style='margin-top:8px'><b>%s</b></div>" % html.escape(" — ".join(row)), unsafe_allow_html=True)
+        cols = st.columns(len(hdr))
+        for ci, h in enumerate(hdr):
+            with cols[ci]:
+                k2 = "%s_%d_%d" % (key, ri, ci)
+                if len(chs[ci]) <= 3:
+                    v = st.radio(h, chs[ci], index=None, key=k2, horizontal=True)
+                else:
+                    v = st.selectbox(h, [None] + chs[ci], format_func=lambda x: "—" if x is None else x, key=k2)
+                given[(ri, ci)] = v
+    return given
+
+
+def ex_task(t, key):
+    st.caption("Задача (%s)" % t.get("source", ""))
+    show_blocks(t["cond"])
+    mode = task_mode(t)
+    if mode in ("numeric", "short"):
+        return st.text_input("Только итоговый ответ", key=key)
+    if mode == "text":
+        return st.text_area("Ваш ответ (своими словами)", key=key, height=140)
+    st.info("Эту задачу программа не проверяет: решите на бумаге и сверьтесь с ключом после варианта.")
+    return None
+
+
+def ex_essay(item, key):
+    show_text(item["q"])
+    return st.text_area("Напишите эссе", key=key, height=260)
+
+
+# ---- оценивание: возвращает (баллы от 0 до 1 или None, ваш ответ, правильный ответ)
+def grade_exam_item(kind, item, ans):
+    if kind == "tests":
+        mine = "; ".join(t for l, t in item["opts"] if l in (ans or set())) or "—"
+        right = "; ".join(t for l, t in item["opts"] if l in item["correct"])
+        return (1.0 if (ans or set()) == set(item["correct"]) else 0.0), mine, right
+    if kind == "defs":
+        ok = check_short(ans or "", answer_variants(item["a"]))
+        return (1.0 if ok else 0.0), (ans or "—"), item["a"].split("\n")[0]
+    if kind == "match":
+        t = item["type"]
+        if t == "sequence":
+            order = list(item["order"])
+            picks = ans or []
+            good = sum(1 for p, o in zip(picks, order) if p == o)
+            right = " → ".join(item["items"][k] for k in order)
+            mine = " → ".join(item["items"][p] if p is not None else "—" for p in picks) or "—"
+            return good / len(order), mine, right
+        if t == "choice":
+            right = item["options"][item["correct"]]
+            mine = item["options"][ans] if ans is not None else "—"
+            return (1.0 if ans == item["correct"] else 0.0), mine, right
+        given = ans or {}
+        total = len(item["rows"]) * len(item["fill_headers"])
+        good = sum(1 for (ri, ci), v in given.items() if v == item["answers"][ri][ci])
+        right = "; ".join(" — ".join(r)[:60] + " → " + " | ".join(a) for r, a in zip(item["rows"], item["answers"]))
+        return good / max(1, total), "верно %d из %d" % (good, total), right
+    if kind == "tasks":
+        mode = task_mode(item)
+        right = clean_markers(item["answer"])
+        if mode == "manual":
+            return None, "—", right
+        if mode == "numeric":
+            ok, _ = check_numeric(ans or "", expected_numbers(item["answer"]))
+            return (1.0 if ok else 0.0), (ans or "—"), right
+        if mode == "short":
+            ok = check_short(ans or "", item.get("accept") or answer_variants(right))
+            return (1.0 if ok else 0.0), (ans or "—"), right
+        ref = right + " " + " ".join(clean_markers(b.get("t", "")) for b in item["solution"] if b["k"] == "p")
+        res = check_text(ans or "", ref, " ".join(b.get("t", "") for b in item["cond"] if b["k"] == "p"))
+        return min(1.0, res["coverage"] / 0.5), (ans or "—"), right
+    txt = ans or ""
+    if len(txt.split()) < 5:
+        return 0.0, txt or "—", "(см. примерный ответ)"
+    res = check_text(txt, item["a"], item["q"], item.get("idf"))
+    return min(1.0, res["coverage"] / 0.7), txt, "Не хватает понятий: " + (", ".join(res["missing"]) or "—")
+
+
+def play_exam():
+    ex = st.session_state["exam"]
+    if ex["result"]:
+        show_exam_result(ex)
+        return
+    st.subheader("📋 Вариант")
+    lim = " Лимит по времени: %d мин." % ex["limit"] if ex["limit"] else ""
+    st.caption("Решай всё подряд, ответы проверятся в самом конце.%s Время идёт с момента запуска варианта." % lim)
+    with st.form("exam_%s" % ex["id"]):
+        answers = {}
+        for si, sec in enumerate(ex["sections"]):
+            st.header(sec["title"])
+            for n, item in enumerate(sec["items"]):
+                key = "ex%s_%d_%d" % (ex["id"], si, n)
+                st.markdown("**%d.**" % (n + 1))
+                if sec["kind"] == "tests":
+                    answers[(si, n)] = ex_test(item, key)
+                elif sec["kind"] == "defs":
+                    answers[(si, n)] = ex_defs(item, key)
+                elif sec["kind"] == "match":
+                    answers[(si, n)] = ex_match(item, key, ex["id"] + si * 100 + n)
+                elif sec["kind"] == "tasks":
+                    answers[(si, n)] = ex_task(item, key)
+                else:
+                    answers[(si, n)] = ex_essay(item, key)
+                st.divider()
+        sub = st.form_submit_button("✅ Завершить и проверить", type="primary")
+    if sub:
+        elapsed = time.time() - ex["start"]
+        out = []
+        for si, sec in enumerate(ex["sections"]):
+            rows = []
+            for n, item in enumerate(sec["items"]):
+                sc, mine, right = grade_exam_item(sec["kind"], item, answers.get((si, n)))
+                q = item.get("q") or item.get("prompt") or "Задача (%s)" % item.get("source", "")
+                rows.append({"score": sc, "mine": mine, "right": right, "q": q})
+            out.append({"title": sec["title"], "rows": rows})
+        ex["result"] = {"sections": out, "elapsed": elapsed}
+        st.rerun()
+
+
+def show_exam_result(ex):
+    res = ex["result"]
+    got = tot = 0.0
+    st.header("Результат варианта")
+    table = ["| Часть | Баллы | % |", "|---|---|---|"]
+    for sec in res["sections"]:
+        g = [r["score"] for r in sec["rows"] if r["score"] is not None]
+        a, b = sum(g), len(g)
+        got += a
+        tot += b
+        table.append("| %s | %.1f из %d | %d%% |" % (sec["title"], a, b, int(round(100 * a / b)) if b else 0))
+    st.markdown("\n".join(table))
+    pct = int(round(100 * got / tot)) if tot else 0
+    mins = int(res["elapsed"] // 60)
+    st.metric("Итого", "%.1f из %d (%d%%)" % (got, tot, pct))
+    msg = "Времени ушло: %d мин." % mins
+    if ex["limit"]:
+        msg += " Лимит был %d мин - %s." % (ex["limit"], "уложилась" if mins <= ex["limit"] else "не уложилась")
+    st.caption(msg)
+    if any(r["score"] is None for sec in res["sections"] for r in sec["rows"]):
+        st.caption("Задачи без автопроверки в баллы не входят - сверь их с ключом сама.")
+    st.subheader("Разбор")
+    for sec in res["sections"]:
+        bad = [r for r in sec["rows"] if r["score"] is None or r["score"] < 1.0]
+        with st.expander("%s: разобрать %d из %d" % (sec["title"], len(bad), len(sec["rows"])), expanded=False):
+            if not bad:
+                st.success("Всё верно!")
+            for r in bad:
+                st.markdown("**%s**" % html.escape(clean_markers(r["q"])[:350]), unsafe_allow_html=True)
+                st.markdown("Твой ответ: %s" % html.escape(str(r["mine"])[:600]))
+                st.markdown("Правильно: %s" % html.escape(str(r["right"])[:900]))
+                st.divider()
+    c1, c2 = st.columns(2)
+    if c1.button("🔀 Новый вариант (с теми же настройками)", type="primary"):
+        files = find_files()
+        st.session_state["exam"] = build_exam(files, ex["counts"], ex["limit"])
+        st.rerun()
+    if c2.button("Закрыть"):
+        st.session_state.pop("exam", None)
+        st.session_state["view"] = None
+        st.rerun()
+
+
 # ---------------------------------------------------------------- итоги
 def show_summary(run, files):
     items, res = run["items"], run["res"]
@@ -876,6 +1129,7 @@ MODES = {
     "🔗 Соотнесение": "match",
     "🧮 Задачи": "tasks",
     "✍️ Эссе": "essay",
+    "📋 Вариант (как на проверочной)": "exam",
 }
 PLAYERS = {"tests": play_test, "defs": play_defs, "match": play_match, "tasks": play_task, "essay": play_essay}
 
@@ -899,16 +1153,36 @@ def main():
                     names[p] = os.path.splitext(os.path.basename(p))[0]
                 sel = st.selectbox("Тема", list(names.keys()), format_func=lambda k: names[k])
         need = {"defs": "defs", "tasks": "tasks", "match": "matching", "essay": "essays"}.get(kind)
-        if need and not files[need]:
-            st.warning("Не найден файл с данными для этого раздела (см. инструкцию).")
-        limit = st.number_input("Сколько заданий взять (0 = все)", min_value=0, value=0, step=5)
-        dedup = True
-        if kind in ("tests", "defs"):
-            dedup = st.checkbox("Убрать повторяющиеся вопросы", value=True)
+        counts, limit_min = {}, 0
+        if kind == "exam":
+            st.caption("Сколько заданий каждого вида взять в вариант (0 = не брать):")
+            counts["tests"] = st.number_input("Тесты", min_value=0, value=20, step=5)
+            counts["defs"] = st.number_input("Определения", min_value=0, value=5, step=1)
+            counts["match"] = st.number_input("Соотнесение", min_value=0, value=2, step=1)
+            counts["tasks"] = st.number_input("Задачи", min_value=0, value=3, step=1)
+            counts["essay"] = st.number_input("Эссе", min_value=0, value=1, step=1)
+            limit_min = st.number_input("Лимит времени, мин (0 = без лимита)", min_value=0, value=90, step=10)
+            limit = 0
+            dedup = True
+        else:
+            if need and not files[need]:
+                st.warning("Не найден файл с данными для этого раздела (см. инструкцию).")
+            limit = st.number_input("Сколько заданий взять (0 = все)", min_value=0, value=0, step=5)
+            dedup = True
+            if kind in ("tests", "defs"):
+                dedup = st.checkbox("Убрать повторяющиеся вопросы", value=True)
         start = st.button("▶ Начать / перемешать заново", type="primary")
 
     if start:
-        if kind == "tests" and not files["tests"] or (need and not files[need]):
+        if kind == "exam":
+            ex = build_exam(files, counts, limit_min)
+            if not ex["sections"]:
+                st.error("Нечего собирать: проверь, что файлы с данными лежат в репозитории.")
+            else:
+                st.session_state["exam"] = ex
+                st.session_state["view"] = "exam"
+                st.rerun()
+        elif kind == "tests" and not files["tests"] or (need and not files[need]):
             st.error("Для этого раздела нет файлов с данными.")
         else:
             items = build_items(kind, files, sel, int(limit), dedup)
@@ -918,7 +1192,12 @@ def main():
                 title = mode_label if kind != "tests" else "Тесты: %s" % ("все темы" if sel == "ALL" else os.path.splitext(os.path.basename(sel))[0])
                 new_run(kind, title, items)
                 st.session_state["run"].update({"sel": sel, "limit": int(limit), "dedup": dedup})
+                st.session_state["view"] = "run"
                 st.rerun()
+
+    if st.session_state.get("view") == "exam" and st.session_state.get("exam"):
+        play_exam()
+        return
 
     run = st.session_state.get("run")
     if not run:
